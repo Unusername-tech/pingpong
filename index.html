@@ -1,0 +1,659 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Пинг-понг</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --field: #0b1020;
+    --text: #f2f4f8;
+    --hint: #8a93a6;
+    --accent: var(--tg-theme-button-color, #3b82f6);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --bot: #f43f5e;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: var(--field); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overscroll-behavior: none; user-select: none; -webkit-user-select: none;
+  }
+  #app { position: fixed; inset: 0; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+
+  #pauseBtn {
+    position: absolute; top: max(10px, env(safe-area-inset-top)); left: 10px;
+    width: 40px; height: 40px; border-radius: 50%; border: 0;
+    background: rgba(255,255,255,.08); color: var(--text); font-size: 16px; font-weight: 700;
+    display: none; cursor: pointer;
+  }
+
+  .overlay {
+    position: absolute; inset: 0; display: none; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center;
+    background: rgba(8, 12, 24, .78); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  }
+  .overlay.show { display: flex; animation: fade .25s ease; }
+  @keyframes fade { from { opacity: 0; transform: scale(.97); } to { opacity: 1; transform: none; } }
+
+  h1 { margin: 0; font-size: 34px; letter-spacing: .5px; }
+  h2 { margin: 0; font-size: 28px; }
+  .sub { color: var(--hint); font-size: 15px; margin: 0; }
+  .score-big { font-size: 46px; font-weight: 800; letter-spacing: 2px; margin: 4px 0; }
+  .stats { color: var(--hint); font-size: 14px; line-height: 1.6; }
+
+  .seg { display: flex; background: rgba(255,255,255,.08); border-radius: 12px; padding: 4px; gap: 4px; }
+  .seg button {
+    border: 0; background: transparent; color: var(--text); padding: 10px 14px;
+    border-radius: 9px; font-size: 15px; cursor: pointer;
+  }
+  .seg button.active { background: var(--accent); color: var(--accent-text); }
+
+  .btn {
+    min-width: 220px; border: 0; border-radius: 12px; padding: 14px 22px; font-size: 17px; font-weight: 600;
+    background: var(--accent); color: var(--accent-text); cursor: pointer;
+  }
+  .btn.secondary { background: rgba(255,255,255,.1); color: var(--text); }
+  .btn:active { transform: scale(.97); }
+</style>
+</head>
+<body>
+<div id="app">
+  <canvas id="game"></canvas>
+  <button id="pauseBtn" aria-label="Пауза">II</button>
+
+  <div id="menu" class="overlay show">
+    <h1>🏓 Пинг-понг</h1>
+    <p class="sub" id="menuSub">Игра до 5 очков</p>
+    <div class="seg" id="difficulty">
+      <button data-diff="easy">Легко</button>
+      <button data-diff="normal" class="active">Нормально</button>
+      <button data-diff="hard">Сложно</button>
+    </div>
+    <button class="btn" id="startBtn">Играть</button>
+    <p class="sub">Води пальцем по полю — ракетка следует за ним.<br>На компьютере: мышь или стрелки ← →</p>
+  </div>
+
+  <div id="pause" class="overlay">
+    <h2>Пауза</h2>
+    <button class="btn" id="resumeBtn">Продолжить</button>
+    <button class="btn secondary" id="quitBtn">В меню</button>
+  </div>
+
+  <div id="over" class="overlay">
+    <h2 id="overTitle">Победа!</h2>
+    <div class="score-big" id="overScore">5 : 3</div>
+    <div class="stats" id="overStats"></div>
+    <button class="btn" id="rematchBtn">Реванш</button>
+    <button class="btn secondary" id="sendBtn">Отправить результат в чат</button>
+    <button class="btn secondary" id="menuBtn">В меню</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+// ===== Настройки игры =====
+const CONFIG = {
+  winScore: 5,            // очков до победы (бот может передать ?win=N в адресе)
+  ballSpeedStart: 0.55,   // стартовая скорость мяча: доля высоты поля в секунду
+  ballSpeedMax: 1.35,     // максимальная скорость мяча
+  speedUpPerHit: 1.06,    // ускорение после каждого удара ракеткой
+  paddleWidth: 0.24,      // ширина ракетки: доля ширины поля
+  maxBounceAngle: 62,     // максимальный угол отскока от края ракетки, градусы
+  serveDelay: 0.9,        // пауза перед подачей, секунды
+  difficulties: {
+    // speed — скорость ракетки бота (доля ширины в секунду), reaction — как часто бот «думает»,
+    // miss — шанс промаха на каждый мяч, missPerHit — насколько шанс растёт с каждым ударом в розыгрыше
+    easy:   { speed: 0.55, reaction: 0.24, miss: 0.30, missPerHit: 0.04 },
+    normal: { speed: 0.85, reaction: 0.14, miss: 0.16, missPerHit: 0.03 },
+    hard:   { speed: 1.2,  reaction: 0.07, miss: 0.07, missPerHit: 0.02 },
+  },
+};
+const DIFF_NAMES = { easy: "легко", normal: "нормально", hard: "сложно" };
+
+const params = new URLSearchParams(location.search);
+const winParam = parseInt(params.get("win"), 10);
+if (winParam >= 1 && winParam <= 21) CONFIG.winScore = winParam;
+
+// ===== Telegram =====
+const tg = window.Telegram && window.Telegram.WebApp;
+const inTelegram = !!(tg && tg.platform && tg.platform !== "unknown");
+// sendData работает только когда приложение открыто кнопкой клавиатуры бота
+const canSendData = inTelegram && !(tg.initDataUnsafe && tg.initDataUnsafe.query_id);
+
+function tgCall(fn) { try { fn(); } catch (e) { /* старые клиенты Telegram */ } }
+if (tg) {
+  tgCall(() => tg.ready());
+  tgCall(() => tg.expand());
+  tgCall(() => tg.disableVerticalSwipes && tg.disableVerticalSwipes());
+  tgCall(() => tg.setHeaderColor && tg.setHeaderColor("#0b1020"));
+  tgCall(() => tg.setBackgroundColor && tg.setBackgroundColor("#0b1020"));
+}
+const haptic = {
+  hit: () => tgCall(() => tg.HapticFeedback.impactOccurred("light")),
+  wall: () => tgCall(() => tg.HapticFeedback.selectionChanged()),
+  point: (good) => tgCall(() => tg.HapticFeedback.notificationOccurred(good ? "success" : "error")),
+};
+
+// ===== Холст =====
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+let W = 0, H = 0;
+const G = { pw: 0, ph: 0, r: 0, playerY: 0, botY: 0 };
+
+const player = { x: 0, target: 0, flash: 0 };
+const bot = { x: 0, target: 0, flash: 0, think: 0, error: 0 };
+const ball = { x: 0, y: 0, vx: 0, vy: 0, speed: 0 };
+const trail = [];
+const particles = [];
+
+const S = {
+  phase: "menu",        // menu | countdown | serve | play | paused | over
+  diff: "normal",
+  score: { p: 0, b: 0 },
+  timer: 0,             // таймер отсчёта или подачи
+  serveDir: 1,
+  shake: 0,
+  banner: "", bannerTime: 0, bannerGood: true,
+  rally: 0, longestRally: 0,
+  playTime: 0,
+  keys: { left: false, right: false },
+};
+
+function resize() {
+  const oldW = W, oldH = H;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  W = canvas.clientWidth; H = canvas.clientHeight;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  G.pw = W * CONFIG.paddleWidth;
+  G.ph = Math.max(10, H * 0.016);
+  G.r = Math.max(7, Math.min(W, H) * 0.022);
+  const margin = Math.max(56, H * 0.08);
+  G.botY = margin;
+  G.playerY = H - margin - G.ph;
+
+  if (oldW && oldH) {
+    // Сохраняем положение объектов при смене размера окна
+    const kx = W / oldW, ky = H / oldH;
+    player.x *= kx; player.target *= kx; bot.x *= kx; bot.target *= kx;
+    ball.x *= kx; ball.y *= ky; ball.vx *= kx; ball.vy *= ky; ball.speed *= ky;
+    trail.length = 0;
+  } else {
+    player.x = player.target = bot.x = bot.target = W / 2;
+    ball.x = W / 2; ball.y = H / 2;
+  }
+}
+window.addEventListener("resize", resize);
+if (tg) tgCall(() => tg.onEvent("viewportChanged", resize));
+
+// ===== Управление =====
+function pointerToTarget(e) {
+  const rect = canvas.getBoundingClientRect();
+  player.target = e.clientX - rect.left;
+}
+canvas.addEventListener("pointerdown", (e) => { canvas.setPointerCapture(e.pointerId); pointerToTarget(e); });
+canvas.addEventListener("pointermove", (e) => {
+  // Мышь двигает ракетку без нажатия, палец — при касании
+  if (e.pointerType === "mouse" || e.buttons) pointerToTarget(e);
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "ф") S.keys.left = true;
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "в") S.keys.right = true;
+  if (e.key === "Escape" || e.key === " ") {
+    if (S.phase === "play" || S.phase === "serve" || S.phase === "countdown") pauseGame();
+    else if (S.phase === "paused") resumeGame();
+  }
+});
+window.addEventListener("keyup", (e) => {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "ф") S.keys.left = false;
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "в") S.keys.right = false;
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && (S.phase === "play" || S.phase === "serve" || S.phase === "countdown")) pauseGame();
+});
+
+// ===== Экраны =====
+const $ = (id) => document.getElementById(id);
+const screens = { menu: $("menu"), pause: $("pause"), over: $("over") };
+function showScreen(name) {
+  for (const [key, el] of Object.entries(screens)) el.classList.toggle("show", key === name);
+  const inGame = name === null;
+  $("pauseBtn").style.display = inGame ? "block" : "none";
+  if (tg) {
+    tgCall(() => inGame ? tg.BackButton.show() : tg.BackButton.hide());
+    tgCall(() => inGame ? tg.enableClosingConfirmation() : tg.disableClosingConfirmation());
+  }
+}
+if (tg) tgCall(() => tg.BackButton.onClick(() => {
+  if (S.phase === "paused") resumeGame(); else pauseGame();
+}));
+
+$("menuSub").textContent = `Игра до ${CONFIG.winScore} ${plural(CONFIG.winScore, "очка", "очков", "очков")}`;
+$("difficulty").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  S.diff = btn.dataset.diff;
+  for (const b of $("difficulty").querySelectorAll("button")) b.classList.toggle("active", b === btn);
+  haptic.wall();
+});
+$("startBtn").onclick = startGame;
+$("rematchBtn").onclick = startGame;
+$("pauseBtn").onclick = pauseGame;
+$("resumeBtn").onclick = resumeGame;
+$("quitBtn").onclick = toMenu;
+$("menuBtn").onclick = toMenu;
+$("sendBtn").onclick = sendResult;
+if (!canSendData) $("sendBtn").style.display = "none";
+
+function plural(n, one, few, many) {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+}
+
+// ===== Ход игры =====
+function startGame() {
+  S.score.p = 0; S.score.b = 0;
+  S.rally = 0; S.longestRally = 0; S.playTime = 0;
+  S.banner = ""; particles.length = 0; trail.length = 0;
+  player.x = player.target = W / 2;
+  bot.x = bot.target = W / 2;
+  placeBallCenter();
+  S.serveDir = Math.random() < 0.5 ? 1 : -1;
+  S.phase = "countdown"; S.timer = 3;
+  showScreen(null);
+}
+
+function toMenu() {
+  S.phase = "menu";
+  showScreen("menu");
+}
+
+function pauseGame() {
+  if (S.phase === "menu" || S.phase === "over" || S.phase === "paused") return;
+  S.prevPhase = S.phase;
+  S.phase = "paused";
+  showScreen("pause");
+}
+
+function resumeGame() {
+  if (S.phase !== "paused") return;
+  // После паузы — короткий отсчёт, чтобы успеть взять ракетку
+  S.phase = "countdown"; S.timer = S.prevPhase === "countdown" ? S.timer : 1.5;
+  S.resumeTo = S.prevPhase === "countdown" ? "serve" : S.prevPhase;
+  showScreen(null);
+}
+
+function placeBallCenter() {
+  ball.x = W / 2; ball.y = H / 2; ball.vx = 0; ball.vy = 0;
+  trail.length = 0;
+}
+
+function launchBall() {
+  ball.speed = CONFIG.ballSpeedStart * H;
+  const angle = (Math.random() * 0.7 - 0.35); // отклонение от вертикали, радианы
+  ball.vx = Math.sin(angle) * ball.speed;
+  ball.vy = Math.cos(angle) * ball.speed * S.serveDir;
+  S.rally = 0;
+  bot.error = randomBotError();
+}
+
+// Куда бот целится относительно мяча: обычно в пределах ракетки (меняет угол удара),
+// а иногда — мимо, чтобы его можно было обыграть
+function randomBotError() {
+  const d = CONFIG.difficulties[S.diff];
+  const side = Math.random() < 0.5 ? -1 : 1;
+  if (Math.random() < d.miss + d.missPerHit * S.rally) {
+    return side * G.pw * (0.6 + Math.random() * 0.5);
+  }
+  return side * Math.random() * G.pw * 0.35;
+}
+
+function finishGame() {
+  S.phase = "over";
+  const won = S.score.p > S.score.b;
+  haptic.point(won);
+  $("overTitle").textContent = won ? "🏆 Победа!" : "🤖 Бот победил";
+  $("overScore").textContent = `${S.score.p} : ${S.score.b}`;
+  const secs = Math.round(S.playTime);
+  $("overStats").innerHTML =
+    `Сложность: ${DIFF_NAMES[S.diff]}<br>` +
+    `Самый длинный розыгрыш: ${S.longestRally} ${plural(S.longestRally, "удар", "удара", "ударов")}<br>` +
+    `Время: ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+  showScreen("over");
+}
+
+function sendResult() {
+  if (!canSendData) return;
+  const payload = {
+    v: 1,
+    player: S.score.p,
+    bot: S.score.b,
+    win: CONFIG.winScore,
+    difficulty: S.diff,
+    duration: Math.round(S.playTime),
+    longest_rally: S.longestRally,
+  };
+  tgCall(() => tg.sendData(JSON.stringify(payload))); // Telegram закроет приложение
+}
+
+function scorePoint(playerScored) {
+  if (playerScored) S.score.p++; else S.score.b++;
+  S.longestRally = Math.max(S.longestRally, S.rally);
+  S.shake = 0.3;
+  S.banner = playerScored ? "+1 тебе" : "+1 боту";
+  S.bannerGood = playerScored;
+  S.bannerTime = 1.1;
+  burst(ball.x, playerScored ? 0 : H, playerScored ? "#4ade80" : "#f43f5e", 26);
+  haptic.point(playerScored);
+
+  if (S.score.p >= CONFIG.winScore || S.score.b >= CONFIG.winScore) {
+    placeBallCenter();
+    setTimeout(finishGame, 700);
+    S.phase = "ending";
+    return;
+  }
+  // Подаём в сторону того, кто пропустил
+  S.serveDir = playerScored ? -1 : 1;
+  placeBallCenter();
+  S.phase = "serve"; S.timer = CONFIG.serveDelay;
+}
+
+// ===== Физика =====
+function update(dt) {
+  // Тряска, баннер и частицы обновляются в любой фазе
+  S.shake = Math.max(0, S.shake - dt);
+  S.bannerTime = Math.max(0, S.bannerTime - dt);
+  player.flash = Math.max(0, player.flash - dt * 3);
+  bot.flash = Math.max(0, bot.flash - dt * 3);
+  updateParticles(dt);
+
+  if (S.phase === "menu" || S.phase === "paused" || S.phase === "over") return;
+
+  updatePlayer(dt);
+  updateBot(dt);
+
+  if (S.phase === "countdown") {
+    S.timer -= dt;
+    if (S.timer <= 0) {
+      const next = S.resumeTo || "serve";
+      S.resumeTo = null;
+      if (next === "play") { S.phase = "play"; }
+      else { S.phase = "serve"; S.timer = 0.35; }
+    }
+    return;
+  }
+  if (S.phase === "serve") {
+    S.timer -= dt;
+    if (S.timer <= 0) { launchBall(); S.phase = "play"; }
+    return;
+  }
+  if (S.phase !== "play") return;
+
+  S.playTime += dt;
+  moveBall(dt);
+}
+
+function updatePlayer(dt) {
+  const keyDir = (S.keys.right ? 1 : 0) - (S.keys.left ? 1 : 0);
+  if (keyDir) player.target += keyDir * W * 1.5 * dt;
+  player.target = clamp(player.target, G.pw / 2, W - G.pw / 2);
+  // Плавное следование за пальцем
+  player.x += (player.target - player.x) * Math.min(1, dt * 28);
+  player.x = clamp(player.x, G.pw / 2, W - G.pw / 2);
+}
+
+function updateBot(dt) {
+  const d = CONFIG.difficulties[S.diff];
+  bot.think -= dt;
+  if (bot.think <= 0) {
+    bot.think = d.reaction;
+    if (S.phase === "play" && ball.vy < 0) {
+      bot.target = predictX(G.botY + G.ph + G.r) + bot.error;
+    } else {
+      bot.target = W / 2 + (ball.x - W / 2) * 0.3; // возвращается к центру
+    }
+  }
+  const maxMove = d.speed * W * dt;
+  bot.x += clamp(bot.target - bot.x, -maxMove, maxMove);
+  bot.x = clamp(bot.x, G.pw / 2, W - G.pw / 2);
+}
+
+// Где мяч пересечёт линию y с учётом отскоков от стен
+function predictX(lineY) {
+  if (ball.vy === 0) return ball.x;
+  const t = (lineY - ball.y) / ball.vy;
+  if (t < 0) return ball.x;
+  const span = W - 2 * G.r;
+  let u = (ball.x + ball.vx * t - G.r) % (2 * span);
+  if (u < 0) u += 2 * span;
+  return (u > span ? 2 * span - u : u) + G.r;
+}
+
+function moveBall(dt) {
+  // Делим шаг на подшаги, чтобы быстрый мяч не пролетал сквозь ракетку
+  const dist = Math.hypot(ball.vx, ball.vy) * dt;
+  const steps = Math.max(1, Math.ceil(dist / (G.r * 0.5)));
+  const h = dt / steps;
+  for (let i = 0; i < steps; i++) {
+    ball.x += ball.vx * h;
+    ball.y += ball.vy * h;
+
+    if (ball.x < G.r) { ball.x = G.r; ball.vx = Math.abs(ball.vx); wallHit(); }
+    else if (ball.x > W - G.r) { ball.x = W - G.r; ball.vx = -Math.abs(ball.vx); wallHit(); }
+
+    if (ball.vy > 0 && hitsPaddle(player.x, G.playerY)) { paddleHit(player, -1); }
+    else if (ball.vy < 0 && hitsPaddle(bot.x, G.botY)) { paddleHit(bot, 1); }
+
+    if (ball.y - G.r > H) { scorePoint(false); return; }
+    if (ball.y + G.r < 0) { scorePoint(true); return; }
+  }
+  trail.push({ x: ball.x, y: ball.y });
+  if (trail.length > 16) trail.shift();
+}
+
+function hitsPaddle(px, py) {
+  return ball.y + G.r >= py && ball.y - G.r <= py + G.ph &&
+         ball.x >= px - G.pw / 2 - G.r && ball.x <= px + G.pw / 2 + G.r;
+}
+
+function paddleHit(p, dir) {
+  // Угол отскока зависит от точки удара: центр — прямо, край — под углом
+  const rel = clamp((ball.x - p.x) / (G.pw / 2), -1, 1);
+  const angle = rel * CONFIG.maxBounceAngle * Math.PI / 180;
+  ball.speed = Math.min(ball.speed * CONFIG.speedUpPerHit, CONFIG.ballSpeedMax * H);
+  ball.vx = Math.sin(angle) * ball.speed;
+  ball.vy = Math.cos(angle) * ball.speed * dir;
+  ball.y = dir < 0 ? G.playerY - G.r : G.botY + G.ph + G.r;
+  p.flash = 1;
+  S.rally++;
+  const color = p === player ? accentColor() : "#f43f5e";
+  burst(ball.x, ball.y, color, 12);
+  if (p === player) { haptic.hit(); bot.error = randomBotError(); }
+}
+
+function wallHit() {
+  burst(ball.x, ball.y, "#94a3b8", 5);
+}
+
+// ===== Частицы =====
+function burst(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = (0.15 + Math.random() * 0.45) * Math.min(W, H);
+    particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 1, size: 1.5 + Math.random() * 2.5, color });
+  }
+  if (particles.length > 300) particles.splice(0, particles.length - 300);
+}
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= 1 - dt * 3; p.vy *= 1 - dt * 3;
+    p.life -= dt * 1.6;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// ===== Отрисовка =====
+let cachedAccent = null;
+function accentColor() {
+  if (!cachedAccent) {
+    const c = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
+    cachedAccent = c || "#3b82f6";
+  }
+  return cachedAccent;
+}
+
+function draw() {
+  ctx.save();
+  if (S.shake > 0) {
+    const k = S.shake * 14;
+    ctx.translate((Math.random() - 0.5) * k, (Math.random() - 0.5) * k);
+  }
+
+  // Фон
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, "#160f24");
+  bg.addColorStop(0.5, "#0b1020");
+  bg.addColorStop(1, "#0b1424");
+  ctx.fillStyle = bg;
+  ctx.fillRect(-20, -20, W + 40, H + 40);
+
+  // Центральная линия
+  ctx.strokeStyle = "rgba(255,255,255,.12)";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([10, 12]);
+  ctx.beginPath(); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath(); ctx.arc(W / 2, H / 2, Math.min(W, H) * 0.12, 0, Math.PI * 2); ctx.stroke();
+
+  // Большой счёт на поле
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.font = `800 ${Math.round(Math.min(W, H) * 0.22)}px -apple-system, Segoe UI, Roboto, sans-serif`;
+  ctx.fillStyle = "rgba(244,63,94,.10)";
+  ctx.fillText(S.score.b, W / 2, H * 0.27);
+  ctx.fillStyle = "rgba(255,255,255,.09)";
+  ctx.fillText(S.score.p, W / 2, H * 0.73);
+
+  if (S.phase !== "menu") {
+    drawPaddle(bot.x, G.botY, "#f43f5e", bot.flash);
+    drawPaddle(player.x, G.playerY, accentColor(), player.flash);
+    drawTrail();
+    drawBall();
+  }
+
+  // Частицы
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Подписи сторон
+  ctx.font = "600 13px -apple-system, Segoe UI, Roboto, sans-serif";
+  ctx.fillStyle = "rgba(255,255,255,.35)";
+  ctx.fillText(`БОТ · ${DIFF_NAMES[S.diff]}`, W / 2, G.botY - 18);
+  ctx.fillText("ТЫ", W / 2, G.playerY + G.ph + 22);
+
+  // Отсчёт
+  if (S.phase === "countdown") {
+    const n = Math.ceil(S.timer);
+    const frac = S.timer - Math.floor(S.timer);
+    ctx.font = `800 ${Math.round(Math.min(W, H) * (0.2 + frac * 0.08))}px -apple-system, Segoe UI, Roboto, sans-serif`;
+    ctx.fillStyle = `rgba(255,255,255,${0.4 + frac * 0.6})`;
+    ctx.fillText(n > 0 ? n : "", W / 2, H / 2);
+  }
+
+  // Баннер очка
+  if (S.bannerTime > 0) {
+    const a = Math.min(1, S.bannerTime * 2);
+    ctx.globalAlpha = a;
+    ctx.font = `800 ${Math.round(Math.min(W, H) * 0.09)}px -apple-system, Segoe UI, Roboto, sans-serif`;
+    ctx.fillStyle = S.bannerGood ? "#4ade80" : "#f43f5e";
+    ctx.fillText(S.banner, W / 2, H / 2 - (1.1 - S.bannerTime) * 30);
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+function drawPaddle(cx, y, color, flash) {
+  const x = cx - G.pw / 2;
+  ctx.save();
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 16 + flash * 24;
+  ctx.fillStyle = color;
+  roundRect(x, y, G.pw, G.ph, G.ph / 2);
+  ctx.fill();
+  if (flash > 0) {
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = flash * 0.7;
+    ctx.fillStyle = "#ffffff";
+    roundRect(x, y, G.pw, G.ph, G.ph / 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawTrail() {
+  for (let i = 0; i < trail.length; i++) {
+    const t = trail[i];
+    const k = (i + 1) / trail.length;
+    ctx.globalAlpha = k * 0.35;
+    ctx.fillStyle = "#e2e8f0";
+    ctx.beginPath(); ctx.arc(t.x, t.y, G.r * k, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawBall() {
+  let alpha = 1;
+  if (S.phase === "serve") alpha = 0.5 + 0.5 * Math.abs(Math.sin(performance.now() / 120)); // мигает перед подачей
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.shadowColor = "#ffffff";
+  ctx.shadowBlur = 18;
+  const g = ctx.createRadialGradient(ball.x - G.r * 0.3, ball.y - G.r * 0.3, 1, ball.x, ball.y, G.r);
+  g.addColorStop(0, "#ffffff");
+  g.addColorStop(1, "#cbd5e1");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(ball.x, ball.y, G.r, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+// ===== Главный цикл =====
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.033, (now - last) / 1000); // защита от рывков после сворачивания
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
